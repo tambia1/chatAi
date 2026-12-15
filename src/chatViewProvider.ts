@@ -420,7 +420,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
   private postInit(): void {
     if (!this.view) return;
     const config = vscode.workspace.getConfiguration('chatAi');
-    const models = config.get<string[]>('models', ['gemma4:12b', 'gemma4:31b', 'qwen3.6:35b']);
+    const models = config.get<string[]>('models', ['gemma4:12b', 'gemma4:31b', 'qwen3.6:35b', 'qwen4:35b-a3b']);
     const selected = config.get<string>('model', models[0] ?? 'gemma4:12b');
     const numCtx = config.get<number>('numCtx', 2048);
     this.view.webview.postMessage({ type: 'init', models, selected, numCtx });

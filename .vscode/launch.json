@@ -50,6 +50,13 @@
       "request": "launch",
       "command": "ollama run qwen3.6:35b",
       "cwd": "${workspaceFolder}"
+    },
+    {
+      "name": "Run qwen4:35b-a3b",
+      "type": "node-terminal",
+      "request": "launch",
+      "command": "ollama run qwen4:35b-a3b",
+      "cwd": "${workspaceFolder}"
     }
   ]
 }

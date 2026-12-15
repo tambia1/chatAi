@@ -69,7 +69,8 @@
           "default": [
             "gemma4:12b",
             "gemma4:31b",
-            "qwen3.6:35b"
+            "qwen3.6:35b",
+            "qwen4:35b-a3b"
           ],
           "description": "List of Ollama models offered in the chat view's model picker."
         },
