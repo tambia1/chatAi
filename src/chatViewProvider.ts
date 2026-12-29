@@ -1,5 +1,6 @@
 import * as vscode from 'vscode';
 import { exec, execFile } from 'child_process';
+import * as os from 'os';
 import { promisify } from 'util';
 
 const execAsync = promisify(exec);
@@ -50,6 +51,10 @@ interface OllamaChunk {
 }
 
 const MAX_CHAT_ROUNDS = 5;
+const MIN_FREE_BYTES = 2e9;
+
+/** An error whose message is already written for the user. */
+class ChatError extends Error { }
 
 type ToolPermission = 'read' | 'write' | 'delete' | 'git' | 'run';
 
@@ -628,12 +633,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         this.view.webview.postMessage({ type: 'assistantEnd', cancelled: true, durationMs: Date.now() - startedAt });
         ended = true;
       } else {
-        const message = error?.message ?? String(caughtError);
-        this.view.webview.postMessage({
-          type: 'error',
-          text: `Failed to fetch ${endpoint}: ${message}.\n` +
-            'Make sure `ollama serve` is running and the endpoint matches chatAi.endpoint.',
-        });
+        this.view.webview.postMessage({ type: 'error', text: this.describeError(caughtError, endpoint) });
       }
     } finally {
       if (!ended) this.view.webview.postMessage({ type: 'assistantEnd', durationMs: Date.now() - startedAt });
@@ -861,13 +861,23 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       if (chunk.done) this.view?.webview.postMessage({ type: 'stats', text: this.describeStats(chunk) });
     };
 
+    // Part of the model must still be in memory. Cancel the load before the system starts killing processes.
+    // macOS does not count reclaimable cache as free, so the check would misfire there.
+    const memoryGuard = new AbortController();
+    const requestSignal = AbortSignal.any([signal, memoryGuard.signal]);
+    const guardMemory = settings.computeMode === 'cpu' && process.platform !== 'darwin' && this.isLocalUrl(baseUrl);
+
     // Ollama sends nothing while it loads the model and reads the prompt, so poll for the stage.
     const reportWaiting = async (): Promise<void> => {
       while (phase === 'waiting' && !signal.aborted) {
         const loaded = await this.isModelLoaded(baseUrl, model);
         if (phase !== 'waiting' || signal.aborted) return;
+        if (!loaded && guardMemory && os.freemem() < MIN_FREE_BYTES) {
+          memoryGuard.abort();
+          return;
+        }
         this.postStatus(loaded ? `Reading the prompt (~${promptTokens} tokens)` : `Loading ${model} into memory`);
-        await new Promise((resolve) => setTimeout(resolve, 1000));
+        await new Promise((resolve) => setTimeout(resolve, 500));
       }
     };
     void reportWaiting();
@@ -877,7 +887,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ model, messages, tools, stream: true, think: settings.think, options: this.getOllamaOptions(settings) }),
-        signal,
+        signal: requestSignal,
       });
       if (!response.ok || !response.body) {
         throw new Error(`HTTP ${response.status} ${response.statusText}`);
@@ -904,6 +914,11 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         }
         if (done) break;
       }
+    } catch (error) {
+      if (memoryGuard.signal.aborted && !signal.aborted) {
+        throw new ChatError(`Stopped loading ${model} because this computer is almost out of memory. Close some apps and try again, or pick a smaller model.`);
+      }
+      throw error;
     } finally {
       phase = 'done';
     }
@@ -911,8 +926,27 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     return result;
   }
 
+  private describeError(caughtError: unknown, endpoint: string): string {
+    if (caughtError instanceof ChatError) return caughtError.message;
+    const error = caughtError as { message?: string; cause?: { code?: string; errors?: { code?: string }[] } };
+    const message = error?.message ?? String(caughtError);
+    const code = error?.cause?.code ?? error?.cause?.errors?.[0]?.code;
+    if (['ECONNREFUSED', 'ENOTFOUND', 'EAI_AGAIN'].includes(code ?? '')) {
+      return `Could not connect to ${endpoint}.\nMake sure \`ollama serve\` is running and the endpoint matches chatAi.endpoint.`;
+    }
+    if (['fetch failed', 'terminated'].includes(message)) {
+      return `Lost the connection to Ollama${code ? ` (${code})` : ''}.\n` +
+        'It may have run out of memory. Try a smaller model, or check the Ollama log.';
+    }
+    return `Ollama request failed: ${message}`;
+  }
+
   private postStatus(text: string): void {
     this.view?.webview.postMessage({ type: 'status', text });
+  }
+
+  private isLocalUrl(url: string): boolean {
+    return /^https?:\/\/(localhost|127\.0\.0\.1|\[::1\])(:|\/|$)/i.test(url);
   }
 
   private async isModelLoaded(baseUrl: string, model: string): Promise<boolean> {
@@ -947,9 +981,13 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     return parts.join(' \u00b7 ');
   }
 
-  private getOllamaOptions(settings: ChatRequestSettings): Record<string, number> {
-    const options: Record<string, number> = { num_ctx: settings.numCtx };
-    if (settings.computeMode === 'cpu') options.num_gpu = 0;
+  private getOllamaOptions(settings: ChatRequestSettings): Record<string, number | boolean> {
+    const options: Record<string, number | boolean> = { num_ctx: settings.numCtx };
+    if (settings.computeMode === 'cpu') {
+      options.num_gpu = 0;
+      // Read weights from disk as needed, so a model larger than free memory runs slowly instead of crashing.
+      options.use_mmap = true;
+    }
     if (settings.computeMode === 'layers') options.num_gpu = settings.gpuLayers;
     return options;
   }

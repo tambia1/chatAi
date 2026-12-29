@@ -2,7 +2,7 @@
   "name": "chatai",
   "displayName": "chatAi",
   "description": "Chat with your local AI model from VS Code.",
-  "version": "0.0.5",
+  "version": "0.0.6",
   "publisher": "local",
   "icon": "media/chatAi.png",
   "engines": {
