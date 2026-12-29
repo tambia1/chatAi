@@ -72,7 +72,24 @@ body {
   margin-bottom: 8px;
   padding: 6px 10px;
   white-space: pre-wrap;
-  color: #586476;
+  color: #8390A3;
+}
+
+.message.assistant .thinking-content:empty,
+.message.assistant .thinking-footer:empty {
+  display: none;
+}
+
+.message.assistant .thinking-footer {
+  margin-top: 4px;
+  font-size: 0.85em;
+}
+
+.think-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  white-space: nowrap;
 }
 
 .message.assistant .response {

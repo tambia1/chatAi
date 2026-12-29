@@ -31,8 +31,25 @@ interface ToolCall {
 interface OllamaMessage {
   role: 'system' | 'user' | 'assistant' | 'tool';
   content: string;
+  thinking?: string;
   tool_calls?: ToolCall[];
 }
+
+interface OllamaChunk {
+  message?: Partial<OllamaMessage>;
+  response?: string;
+  text?: string;
+  error?: string;
+  done?: boolean;
+  done_reason?: string;
+  load_duration?: number;
+  prompt_eval_count?: number;
+  prompt_eval_duration?: number;
+  eval_count?: number;
+  eval_duration?: number;
+}
+
+const MAX_CHAT_ROUNDS = 5;
 
 type ToolPermission = 'read' | 'write' | 'delete' | 'git' | 'run';
 
@@ -420,8 +437,8 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
   private postInit(): void {
     if (!this.view) return;
     const config = vscode.workspace.getConfiguration('chatAi');
-    const models = config.get<string[]>('models', ['gemma4:12b', 'gemma4:31b', 'qwen3.6:35b', 'qwen4:35b-a3b']);
-    const selected = config.get<string>('model', models[0] ?? 'gemma4:12b');
+    const models = config.get<string[]>('models', ['gemma4:12b', 'gemma4:31b', 'qwen3.6:35b', 'qwen4:35b-a3b', 'muse-glimmer-1.5:30b']);
+    const selected = config.get<string>('model', 'qwen4:35b-a3b');
     const numCtx = config.get<number>('numCtx', 2048);
     this.view.webview.postMessage({ type: 'init', models, selected, numCtx });
     this.postContext();
@@ -570,7 +587,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 
     const config = vscode.workspace.getConfiguration('chatAi');
     const endpoint = config.get<string>('endpoint', 'http://localhost:11434');
-    const model = requestedModel?.trim() || config.get<string>('model', 'gemma4:12b');
+    const model = requestedModel?.trim() || config.get<string>('model', 'qwen4:35b-a3b');
     const settings = requestedSettings ?? this.sessionSettings ?? this.normalizeRequestSettings(undefined);
     this.sessionSettings = settings;
     const numCtx = settings.numCtx;
@@ -590,84 +607,25 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     let ended = false;
 
     try {
-      const response = await fetch(`${endpoint.replace(/\/$/, '')}/api/chat`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          model,
-          messages,
-          tools: settings.includeTools ? WORKSPACE_TOOLS : [],
-          stream: true,
-          think: settings.think,
-          options: this.getOllamaOptions(settings),
-        }),
-        signal: controller.signal,
-      });
-
-      if (!response.ok || !response.body) {
-        throw new Error(`HTTP ${response.status} ${response.statusText}`);
-      }
-
-      const reader = response.body.getReader();
-      const decoder = new TextDecoder();
-      let buffer = '';
-
-      let toolCalls: ToolCall[] = [];
-      let responseMessage: OllamaMessage = { role: 'assistant', content: '' };
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        buffer += decoder.decode(value, { stream: true });
-        let newlineIndex: number;
-        while ((newlineIndex = buffer.indexOf('\n')) !== -1) {
-          let line = buffer.slice(0, newlineIndex).trim();
-          buffer = buffer.slice(newlineIndex + 1);
-          if (!line) continue;
-          if (line.startsWith('data:')) {
-            line = line.replace(/^data:\s*/, '');
-          }
-          if (!line || line === '[DONE]') continue;
-          try {
-            const chunk = JSON.parse(line);
-            const message = chunk.message ?? { role: 'assistant', content: '' };
-            responseMessage.content += typeof message.content === 'string' ? message.content : '';
-            if (message.tool_calls) toolCalls.push(...message.tool_calls);
-            if (typeof message.thinking === 'string' && message.thinking.length > 0) {
-              const thinking = message.thinking.replace(/<unused\d+>/g, '');
-              if (thinking) this.view.webview.postMessage({ type: 'thinkingChunk', text: thinking });
-            }
-
-            const content =
-              (typeof message.content === 'string' ? message.content : '') ||
-              (typeof chunk.response === 'string' ? chunk.response : '') ||
-              (typeof chunk.text === 'string' ? chunk.text : '');
-            if (content.length > 0) {
-              assistantText += content;
-              this.view.webview.postMessage({ type: 'assistantChunk', text: content });
-            }
-          } catch {
-            // ignore non-JSON / partial lines
-          }
+      for (let round = 0; round < MAX_CHAT_ROUNDS; round++) {
+        const message = await this.streamChat(endpoint, model, settings, messages, controller.signal, (content) => {
+          assistantText += content;
+        });
+        messages.push(message);
+        if (!message.tool_calls?.length) break;
+        for (const call of message.tool_calls) {
+          const name = call.function?.name ?? '';
+          this.postStatus(`Running ${name}`);
+          this.view.webview.postMessage({ type: 'step', text: this.describeToolCall(call) });
+          messages.push({ role: 'tool', content: await this.executeFileTool(name, call.function?.arguments) });
         }
-      }
-      if (responseMessage.content && !assistantText) {
-        assistantText += responseMessage.content;
-        this.view.webview.postMessage({ type: 'assistantChunk', text: responseMessage.content });
-      }
-      if (toolCalls.length) {
-        messages.push({ ...responseMessage, tool_calls: toolCalls });
-        for (const call of toolCalls) {
-          const result = await this.executeFileTool(call.function?.name ?? '', call.function?.arguments);
-          messages.push({ role: 'tool', content: result });
-        }
-        assistantText += await this.continueToolConversation(endpoint, model, settings, messages, controller.signal);
       }
       this.view.webview.postMessage({ type: 'assistantEnd', durationMs: Date.now() - startedAt });
       ended = true;
     } catch (caughtError: unknown) {
       const error = caughtError as { name?: string; message?: string };
       if (error?.name === 'AbortError') {
-        this.view.webview.postMessage({ type: 'assistantEnd', durationMs: Date.now() - startedAt });
+        this.view.webview.postMessage({ type: 'assistantEnd', cancelled: true, durationMs: Date.now() - startedAt });
         ended = true;
       } else {
         const message = error?.message ?? String(caughtError);
@@ -863,38 +821,130 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     }
   }
 
-  private async continueToolConversation(
+  /** Sends one chat request, streaming thinking, text and progress to the webview. */
+  private async streamChat(
     endpoint: string,
     model: string,
     settings: ChatRequestSettings,
     messages: OllamaMessage[],
     signal: AbortSignal,
-  ): Promise<string> {
-    let finalText = '';
-    for (let attempt = 0; attempt < 4; attempt++) {
-      const response = await fetch(`${endpoint.replace(/\/$/, '')}/api/chat`, {
+    onContent: (text: string) => void,
+  ): Promise<OllamaMessage> {
+    const baseUrl = endpoint.replace(/\/$/, '');
+    const tools = settings.includeTools ? WORKSPACE_TOOLS : [];
+    const promptTokens = Math.ceil((JSON.stringify(messages).length + JSON.stringify(tools).length) / 4);
+    const result: OllamaMessage = { role: 'assistant', content: '' };
+    const toolCalls: ToolCall[] = [];
+    let phase: 'waiting' | 'thinking' | 'writing' | 'done' = 'waiting';
+
+    const handleChunk = (chunk: OllamaChunk): void => {
+      if (chunk.error) throw new Error(chunk.error);
+      if (chunk.message?.tool_calls) toolCalls.push(...chunk.message.tool_calls);
+
+      const thinking = (chunk.message?.thinking ?? '').replace(/<unused\d+>/g, '');
+      if (thinking) {
+        if (phase !== 'thinking') this.postStatus('Thinking');
+        phase = 'thinking';
+        result.thinking = (result.thinking ?? '') + thinking;
+        this.view?.webview.postMessage({ type: 'thinkingChunk', text: thinking });
+      }
+
+      const content = chunk.message?.content || chunk.response || chunk.text || '';
+      if (content) {
+        if (phase !== 'writing') this.postStatus('Writing');
+        phase = 'writing';
+        result.content += content;
+        onContent(content);
+        this.view?.webview.postMessage({ type: 'assistantChunk', text: content });
+      }
+
+      if (chunk.done) this.view?.webview.postMessage({ type: 'stats', text: this.describeStats(chunk) });
+    };
+
+    // Ollama sends nothing while it loads the model and reads the prompt, so poll for the stage.
+    const reportWaiting = async (): Promise<void> => {
+      while (phase === 'waiting' && !signal.aborted) {
+        const loaded = await this.isModelLoaded(baseUrl, model);
+        if (phase !== 'waiting' || signal.aborted) return;
+        this.postStatus(loaded ? `Reading the prompt (~${promptTokens} tokens)` : `Loading ${model} into memory`);
+        await new Promise((resolve) => setTimeout(resolve, 1000));
+      }
+    };
+    void reportWaiting();
+
+    try {
+      const response = await fetch(`${baseUrl}/api/chat`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ model, messages, tools: settings.includeTools ? WORKSPACE_TOOLS : [], stream: false, think: settings.think, options: this.getOllamaOptions(settings) }),
+        body: JSON.stringify({ model, messages, tools, stream: true, think: settings.think, options: this.getOllamaOptions(settings) }),
         signal,
       });
-      if (!response.ok) throw new Error(`HTTP ${response.status} ${response.statusText}`);
-      const payload = await response.json() as { message?: OllamaMessage };
-      const message = payload.message ?? { role: 'assistant', content: '' };
-      messages.push(message);
-      if (message.tool_calls?.length) {
-        for (const call of message.tool_calls) {
-          messages.push({ role: 'tool', content: await this.executeFileTool(call.function?.name ?? '', call.function?.arguments) });
+      if (!response.ok || !response.body) {
+        throw new Error(`HTTP ${response.status} ${response.statusText}`);
+      }
+
+      const reader = response.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = '';
+      while (true) {
+        const { done, value } = await reader.read();
+        buffer += done ? '\n' : decoder.decode(value, { stream: true });
+        let newlineIndex: number;
+        while ((newlineIndex = buffer.indexOf('\n')) !== -1) {
+          const line = buffer.slice(0, newlineIndex).trim().replace(/^data:\s*/, '');
+          buffer = buffer.slice(newlineIndex + 1);
+          if (!line || line === '[DONE]') continue;
+          let chunk: OllamaChunk;
+          try {
+            chunk = JSON.parse(line) as OllamaChunk;
+          } catch {
+            continue; // ignore non-JSON lines
+          }
+          handleChunk(chunk);
         }
-        continue;
+        if (done) break;
       }
-      if (message.content) {
-        finalText += message.content;
-        this.view?.webview.postMessage({ type: 'assistantChunk', text: message.content });
-      }
-      break;
+    } finally {
+      phase = 'done';
     }
-    return finalText;
+    if (toolCalls.length) result.tool_calls = toolCalls;
+    return result;
+  }
+
+  private postStatus(text: string): void {
+    this.view?.webview.postMessage({ type: 'status', text });
+  }
+
+  private async isModelLoaded(baseUrl: string, model: string): Promise<boolean> {
+    try {
+      const response = await fetch(`${baseUrl}/api/ps`, { signal: AbortSignal.timeout(3000) });
+      const payload = await response.json() as { models?: { name?: string }[] };
+      return !!payload.models?.some((entry) => entry.name === model);
+    } catch {
+      return false;
+    }
+  }
+
+  private describeToolCall(call: ToolCall): string {
+    let args: Record<string, unknown> = {};
+    try {
+      const raw = call.function?.arguments;
+      args = (typeof raw === 'string' ? JSON.parse(raw) : raw) ?? {};
+    } catch {
+      // the tool itself reports invalid arguments
+    }
+    const detail = args.command ?? args.path ?? args.fromPath ?? args.branch ?? args.name ?? '';
+    return `${call.function?.name ?? 'unknown tool'} ${String(detail)}`.trim();
+  }
+
+  private describeStats(chunk: OllamaChunk): string {
+    const seconds = (nanoseconds = 0): string => `${(nanoseconds / 1e9).toFixed(1)}s`;
+    const parts: string[] = [];
+    if ((chunk.load_duration ?? 0) >= 1e9) parts.push(`loaded model in ${seconds(chunk.load_duration)}`);
+    if (chunk.prompt_eval_count) parts.push(`read ${chunk.prompt_eval_count} tokens in ${seconds(chunk.prompt_eval_duration)}`);
+    if (chunk.eval_count) parts.push(`generated ${chunk.eval_count} tokens in ${seconds(chunk.eval_duration)}`);
+    if (chunk.done_reason === 'length') parts.push('stopped: context size is full');
+    return parts.join(' \u00b7 ');
   }
 
   private getOllamaOptions(settings: ChatRequestSettings): Record<string, number> {
@@ -1093,7 +1143,6 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     <label class="approval-option"><input type="checkbox" id="includeTree"> Workspace files and folders</label>
     <label class="approval-option"><input type="checkbox" id="includeOpenTabs"> Open tabs</label>
     <label class="approval-option"><input type="checkbox" id="includeTools"> Tools</label>
-    <label class="approval-option"><input type="checkbox" id="think"> Thinking</label>
     <label class="settings-select-row" for="computeMode">
       <span>Compute</span>
       <select id="computeMode" aria-label="Compute mode">
@@ -1129,6 +1178,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
   <div class="row">
     <label for="model" id="modelLabel">Model</label>
     <select id="model" aria-label="Model"></select>
+    <label class="think-toggle" title="Let the model reason first and show it. Slower."><input type="checkbox" id="think"> Think</label>
     <span class="spacer"></span>
     <button type="button" id="cancel" hidden>Stop</button>
     <button type="submit" id="send">Send</button>

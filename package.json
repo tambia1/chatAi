@@ -2,7 +2,7 @@
   "name": "chatai",
   "displayName": "chatAi",
   "description": "Chat with your local AI model from VS Code.",
-  "version": "0.0.3",
+  "version": "0.0.5",
   "publisher": "local",
   "icon": "media/chatAi.png",
   "engines": {
@@ -58,7 +58,7 @@
         },
         "chatAi.model": {
           "type": "string",
-          "default": "gemma4:12b",
+          "default": "qwen4:35b-a3b",
           "description": "Default Ollama model selected on startup (must match a name from `ollama list`)."
         },
         "chatAi.models": {
@@ -70,7 +70,8 @@
             "gemma4:12b",
             "gemma4:31b",
             "qwen3.6:35b",
-            "qwen4:35b-a3b"
+            "qwen4:35b-a3b",
+            "muse-glimmer-1.5:30b"
           ],
           "description": "List of Ollama models offered in the chat view's model picker."
         },

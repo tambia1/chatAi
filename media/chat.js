@@ -125,6 +125,13 @@
     vscode.setState(state);
   });
 
+  thinkElement.checked = (vscode.getState() || {}).think === true;
+  thinkElement.addEventListener('change', () => {
+    const state = vscode.getState() || {};
+    state.think = thinkElement.checked;
+    vscode.setState(state);
+  });
+
   function populateContextSizes(selected, useSaved = true) {
     contextSelectElement.innerHTML = '';
     const saved = (vscode.getState() || {}).numCtx;
@@ -211,14 +218,11 @@
     thinking.className = 'thinking';
     const thinkingHeader = document.createElement('div');
     thinkingHeader.className = 'thinking-header';
-    thinkingHeader.textContent = 'Thinking...';
+    thinkingHeader.textContent = 'Starting...';
     const thinkingContent = document.createElement('div');
     thinkingContent.className = 'thinking-content';
-    thinkingContent.textContent = 'Waiting for response...';
     const thinkingFooter = document.createElement('div');
     thinkingFooter.className = 'thinking-footer';
-    thinkingFooter.textContent = '...done thinking.';
-    thinkingFooter.hidden = true;
     thinking.appendChild(thinkingHeader);
     thinking.appendChild(thinkingContent);
     thinking.appendChild(thinkingFooter);
@@ -230,7 +234,7 @@
     wrapper.appendChild(response);
     messagesElement.appendChild(wrapper);
     messagesElement.scrollTop = messagesElement.scrollHeight;
-    return { loader, thinking, thinkingContent, thinkingFooter, response, responseMeta };
+    return { loader, thinkingHeader, thinkingContent, thinkingFooter, response, responseMeta };
   }
 
   function hideLoader(assistant) {
@@ -292,7 +296,6 @@
     includeTreeElement.checked = settings?.includeTree !== false;
     includeOpenTabsElement.checked = settings?.includeOpenTabs !== false;
     includeToolsElement.checked = settings?.includeTools === true;
-    thinkElement.checked = settings?.think === true;
     computeModeElement.value = settings?.computeMode || 'cpu';
     gpuLayersElement.value = String(settings?.gpuLayers || 1);
     gpuLayersElement.disabled = computeModeElement.value !== 'layers';
@@ -403,10 +406,27 @@
         startAssistantTimer(currentAssistant);
         setStreaming(true);
         break;
+      case 'status':
+        if (currentAssistant) currentAssistant.thinkingHeader.textContent = message.text + '...';
+        break;
+      case 'step':
+        if (currentAssistant) {
+          const content = currentAssistant.thinkingContent;
+          if (content.textContent && !content.textContent.endsWith('\n')) content.textContent += '\n';
+          content.textContent += '\u2192 ' + message.text + '\n';
+          messagesElement.scrollTop = messagesElement.scrollHeight;
+        }
+        break;
+      case 'stats':
+        if (currentAssistant && message.text) {
+          const footer = currentAssistant.thinkingFooter;
+          footer.textContent += (footer.textContent ? '\n' : '') + message.text;
+          messagesElement.scrollTop = messagesElement.scrollHeight;
+        }
+        break;
       case 'thinkingChunk':
         if (currentAssistant) {
           hideLoader(currentAssistant);
-          currentAssistant.thinking.hidden = false;
           currentAssistant.thinkingContent.textContent += message.text;
           messagesElement.scrollTop = messagesElement.scrollHeight;
         }
@@ -414,9 +434,6 @@
       case 'assistantChunk':
         if (currentAssistant) {
           hideLoader(currentAssistant);
-          if (!currentAssistant.thinking.hidden) {
-            currentAssistant.thinkingFooter.hidden = false;
-          }
           currentAssistant.response.textContent += message.text;
           messagesElement.scrollTop = messagesElement.scrollHeight;
         }
@@ -425,6 +442,7 @@
         const assistant = currentAssistant;
         hideLoader(assistant);
         stopAssistantTimer(assistant);
+        if (assistant) assistant.thinkingHeader.textContent = message.cancelled ? 'Stopped' : 'Done';
         if (assistant && assistant.responseMeta) {
           const duration = typeof message.durationMs === 'number' ? message.durationMs : 0;
           assistant.responseMeta.hidden = false;
@@ -438,6 +456,7 @@
       case 'error':
         hideLoader(currentAssistant);
         stopAssistantTimer(currentAssistant);
+        if (currentAssistant) currentAssistant.thinkingHeader.textContent = 'Failed';
         addMessage('error', message.text);
         currentAssistant = null;
         setStreaming(false);
